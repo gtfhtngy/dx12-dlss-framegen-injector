@@ -14,6 +14,9 @@ tests/bin/test_holo tests/bin
 $CXX -std=c++17 -O1 -Wall -Wno-misleading-indentation -o tests/bin/test_brain tests/test_brain.cpp
 echo "== brain v0 + v1 (1.1.8): camera-motion sensor, safe limits, trouble hold, learned camera predictor, learned load governor (simulated game), fuzz"
 tests/bin/test_brain
+$CXX -std=c++17 -O1 -Wall -Wno-misleading-indentation -o tests/bin/test_cortex tests/test_cortex.cpp
+echo "== Cortex 1.1.9: GPU quality statistics + E.Z.D.A. scheduling (policy rules + 20-minute simulated game)"
+tests/bin/test_cortex
 echo "== ClipToPrevClip reprojection tests (1.1.6)"
 tests/bin/test_c2p
 echo "== SNLZ shader-cache codec (1.1.7)"
