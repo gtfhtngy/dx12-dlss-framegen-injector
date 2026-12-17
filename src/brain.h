@@ -1,4 +1,4 @@
-// brain.h - "Brain v1" (v0 rule + online-learned camera predictor + learned load governor). Session-only, safe limits, pure C++.
+// brain.h - "Cortex" (formerly Brain; 1.1.9: + GPU quality statistics). "Brain v1" (v0 rule + online-learned camera predictor + learned load governor). Session-only, safe limits, pure C++.
 //   v1 additions (1.1.8+):
 //   * CamPredictor: an online ridge regression (RLS, 4 weights) that predicts next frame's camera motion from the last 3. The label is the camera motion
 //     that really happens one frame later = free self-supervised training data, no GPU readback. fall0 then opens one frame EARLIER when the camera accelerates and the
@@ -52,6 +52,34 @@ struct Snapshot {                            // read by the overlay (hologram pa
     volatile float cam = 0, f0 = 0.35f, f1 = 1.0f, activity = 0;   // activity 0..1: how far the brain is from the defaults right now
     volatile int adaptedPct = 0, troubleHolds = 0, frames = 0;
     volatile float predErr = 0; volatile int predReady = 0, learnOn = 0;   // v1: predictor RMS error (NDC), ready flag
+    volatile int qReady = 0; volatile float qHole = 0, qUnfill = 0, qDil = 0, qFaded = 0, qKill = 0, qRej = 0, qReproj = 0, qLost = 0;   // 1.1.9: quality statistics (fractions 0..1 of the pixels in the view rect)
+};
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------------
+// 1.1.9 Cortex: the first REAL quality signal. The MV shader counts (cumulative, 16 bins x 8 counters) what happened to every pixel of the view rect; the host reads the counters back
+// with a delay (no stall) and feeds them here. Fractions are smoothed with an EMA. This is a MEASUREMENT: nothing in here changes a shader parameter by itself.
+enum { QS_TOTAL = 0, QS_HOLE, QS_UNFILL, QS_DIL, QS_FADED, QS_KILL, QS_REJ, QS_REPROJ, QS_N };
+static const int kQBins = 16;                    // layout of the GPU buffer: bin * 8 + counter
+struct Quality {
+    uint32_t prev[QS_N] = {}; bool havePrev = false; float ema[QS_N] = {}; uint32_t nFeed = 0; float alpha = 0.05f; uint32_t lastTotal = 0;
+    void Reset() { havePrev = false; nFeed = 0; for (int k = 0; k < QS_N; k++) { prev[k] = 0; ema[k] = 0.f; } lastTotal = 0; }
+    // bins = kQBins * 8 cumulative counters of one consistent GPU snapshot. Returns true when a new sample was folded in.
+    // Sums wrap around at 2^32 on purpose: only DIFFERENCES between two snapshots count (unsigned subtraction is exact across a wrap).
+    bool Feed(const uint32_t* bins) {
+        uint32_t cur[QS_N];
+        for (int k = 0; k < QS_N; k++) { uint32_t a = 0; for (int b = 0; b < kQBins; b++) a += bins[b * 8 + k]; cur[k] = a; }
+        if (!havePrev) { for (int k = 0; k < QS_N; k++) prev[k] = cur[k]; havePrev = true; return false; }   // first snapshot = the baseline
+        uint32_t d[QS_N]; for (int k = 0; k < QS_N; k++) { d[k] = cur[k] - prev[k]; prev[k] = cur[k]; }
+        if (d[QS_TOTAL] < 64u || d[QS_TOTAL] > 0x20000000u) return false;       // no frame in between, a reset, or garbage: ignore
+        lastTotal = d[QS_TOTAL];
+        for (int k = 1; k < QS_N; k++) {
+            const float f = std::min(1.f, (float)((double)d[k] / (double)d[QS_TOTAL]));
+            ema[k] = nFeed == 0 ? f : ema[k] + alpha * (f - ema[k]);
+        }
+        nFeed++; return true;
+    }
+    bool Ready() const { return nFeed >= 8; }
+    float Lost() const { return ema[QS_UNFILL] + ema[QS_KILL]; }               // pixels whose motion vector was lost: hole without support (MV = 0) or faded away (disjoint sets)
 };
 
 // How far the camera alone moves the picture (NDC units, = the 'back' vector length of the MV shader for a static pixel).
@@ -124,6 +152,7 @@ struct CamPredictor {
 struct Brain {
     Limits L; bool enabled = true, learn = true;   // learn=false: exactly the v0 rule (A/B switch: brainlearn=0)
     CamPredictor cp;
+    Quality q;                               // 1.1.9: GPU quality statistics (fed by the host, measurement only)
     float m = 0.f;                           // smoothed camera motion
     float f0 = 0.35f, f1 = 1.0f;
     int hold = 0; Mode mode = MODE_OFF; float lastCam = 0.f; int lastFrame = -1000000;
@@ -163,6 +192,7 @@ struct Brain {
         o.activity = std::min(1.f, std::max(0.f, (f0 - L.f0Def) / std::max(1e-3f, L.f0Max - L.f0Def)));
         o.adaptedPct = nFrames ? (int)(100.0 * nAdapted / nFrames + 0.5) : 0; o.troubleHolds = (int)nHolds; o.frames = (int)nFrames;
         o.predErr = cp.Rms(); o.predReady = (learn && cp.Ready(L.predReady)) ? 1 : 0; o.learnOn = learn ? 1 : 0;
+        o.qHole = q.ema[QS_HOLE]; o.qUnfill = q.ema[QS_UNFILL]; o.qDil = q.ema[QS_DIL]; o.qFaded = q.ema[QS_FADED]; o.qKill = q.ema[QS_KILL]; o.qRej = q.ema[QS_REJ]; o.qReproj = q.ema[QS_REPROJ]; o.qLost = q.Lost(); o.qReady = q.Ready() ? 1 : 0;
     }
 };
 
@@ -213,6 +243,8 @@ struct Governor {
         credit = std::min(credit + sh * ema, (double)L.capFrames * (double)L.share * ema);
         spentWin *= 0.9995;                                                              // slow decay: ~ms spent in the last ~2000 frames
     }
+    // 1.1.9 (E.Z.D.A.): is this a calm moment for background work on OTHER threads (pipeline-cache packing / disk writes)? Not a spike, small jitter, not far above the best frame time seen.
+    bool Calm() const { return frames > 30 && !hot && jit < 0.12 && press < 0.35; }
     double UpperCost(int t) const {
         float x[3]; Features(x); const double p = std::max(0.0, cost[t].Predict(x));
         return p + (double)L.kStd * resStd[t];
