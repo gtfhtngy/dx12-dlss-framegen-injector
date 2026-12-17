@@ -1,5 +1,5 @@
 // SN_MV_CS v3 - engine velocity / camera reprojection -> pixel MVs (R16G16_FLOAT) + depth copy (R32_FLOAT)
-// Bindings unchanged: b0 = 24 root dwords, t0 velocity (UNORM, 0 = static), t1 depth, u0 MV, u1 depth copy. Compiles as cs_5_1 (FXC) and cs_6_x.
+// Bindings: b0 = 24 root dwords, t0 velocity (UNORM, 0 = static), t1 depth, u0 MV, u1 depth copy, u2 quality statistics (1.1.9, Cortex). Compiles as cs_5_1 (FXC) and cs_6_x.
 cbuffer C : register(b0)
 {
     row_major float4x4 M;   // ClipToPrevClip
@@ -13,6 +13,11 @@ Texture2D<float2>   V  : register(t0);
 Texture2D<float>    D  : register(t1);
 RWTexture2D<float2> O  : register(u0);
 RWTexture2D<float>  OD : register(u1);
+// 1.1.9 (Cortex): quality statistics. 16 bins x 8 counters (the bin is picked per thread group, so the global atomics do not all hit one address). CUMULATIVE: never reset, the CPU takes differences.
+//   0 pixels looked at (inside the view rect) | 1 no usable motion vector at decode time | 2 hole that could NOT be filled from neighbours (MV forced to 0) | 3 silhouette dilation applied
+//   4 vector faded by the soft falloff (fade < 0.9) | 5 vector faded away (fade < 0.05) | 6 engine velocity rejected because it was longer than fall1 | 7 pixel got its MV from camera reprojection
+RWStructuredBuffer<uint> ST : register(u2);
+groupshared uint gS[8];
 
 #ifndef SN_EDGE_REL
 #define SN_EDGE_REL 0.05  // relative linear-depth gap that counts as a silhouette (planarity-gated)
@@ -46,6 +51,8 @@ void main(uint3 t : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3 gid 
     const float  farD = (zB > 0.0) ? 0.0 : 1.0;
     const int2   g0   = int2(gid.xy) * int2(GX, GY);
     const uint   gi   = gt.y * GX + gt.x;
+    if (gi < 8) gS[gi] = 0;                                        // covered by the barrier that ends phase 1 (all atomics on gS come after it)
+    uint cHole = 0, cRej = 0, cRep = 0;                            // per-thread statistics of phase 1 (interior texels only)
 
     // ---- phase 1: every tile texel (16x8 + 1-texel halo) is decoded ONCE; no thread returns before the barrier
     [unroll] for (uint k = 0; k < 2; k++)
@@ -63,12 +70,13 @@ void main(uint3 t : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3 gid 
 
             float2 b = float2(0.0, 0.0);
             float  valid = 0.0;
+            bool   rej = false, rep = false;
 
             const float2 v = V.Load(int3(q, 0));
             if (any(v > 0.0))                                      // engine velocity written (UE: 0 = static pixel)
             {
                 const float2 bE = (v - 32767.0 / 65535.0) * (1.0 / (0.499 * 0.5));
-                if (all(isfinite(bE)) && length(bE) < fall1) { b = bE; valid = 1.0; }
+                if (all(isfinite(bE))) { if (length(bE) < fall1) { b = bE; valid = 1.0; } else rej = true; }
             }
             if (valid == 0.0)                                      // static pixel / unusable velocity -> camera reprojection (clip z = raw depth, no linearization needed)
             {
@@ -77,10 +85,11 @@ void main(uint3 t : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3 gid 
                 if (pc.w > 1e-6 && all(isfinite(pc.xyw)))
                 {
                     const float2 br = sp - pc.xy / pc.w;
-                    if (all(isfinite(br))) { b = br; valid = 1.0; }
+                    if (all(isfinite(br))) { b = br; valid = 1.0; rep = true; }
                 }
             }
             gT[i] = float4(b, e, valid);
+            if (all(lt >= 1) && lt.x <= GX && lt.y <= GY && all(uint2(gp) < dim)) { cRej += rej ? 1u : 0u; cRep += rep ? 1u : 0u; cHole += (valid == 0.0) ? 1u : 0u; }
 
             // depth copy: written by the thread that decoded the texel, interior texels only
             if (all(lt >= 1) && lt.x <= GX && lt.y <= GY && all(uint2(gp) < fdim))
@@ -89,40 +98,63 @@ void main(uint3 t : SV_DispatchThreadID, uint3 gt : SV_GroupThreadID, uint3 gid 
     }
     GroupMemoryBarrierWithGroupSync();
 
-    if (any(t.xy >= fdim)) return;
-    if (any(t.xy >= dim)) { O[t.xy] = float2(0.0, 0.0); return; }  // outside the view rect: never leave stale data
+    const bool inFd  = all(t.xy < fdim);
+    const bool inDim = all(t.xy < dim);
+    if (inFd && !inDim) O[t.xy] = float2(0.0, 0.0);                // outside the view rect: never leave stale data
+    uint sTot = 0, sUnfill = 0, sDil = 0, sFaded = 0, sKill = 0;   // statistics of phase 2 (this pixel)
 
-    // ---- phase 2: hole fill + silhouette dilation from LDS (no more global reads)
-    const int    ci   = (gt.y + 1) * TW + gt.x + 1;
-    const float4 c    = gT[ci];
-    const float  eSky = abs(zB) * 1e-7;                            // viewZ > 1e7 = sky
-    const float  eRef = max(c.z, eSky);
-    float2 b = c.xy;
-
-    float2 fs = float2(0.0, 0.0); float fw = 0.0;                  // depth-weighted average of valid neighbours
-    float  eN = c.z; float2 bN = b; int2 oN = int2(0, 0);          // nearest valid neighbour
-    [unroll] for (int dy = -1; dy <= 1; dy++)
-    [unroll] for (int dx = -1; dx <= 1; dx++)
+    if (inDim)
     {
-        if (dx == 0 && dy == 0) continue;
-        const float4 n = gT[ci + dy * TW + dx];
-        const float  w = n.w * saturate(1.0 - abs(n.z - c.z) / (SN_FILL_REL * eRef));
-        fs += w * n.xy; fw += w;
-        if (n.w > 0.5 && n.z > eN) { eN = n.z; bN = n.xy; oN = int2(dx, dy); }
-    }
+        // ---- phase 2: hole fill + silhouette dilation from LDS (no more global reads)
+        const int    ci   = (gt.y + 1) * TW + gt.x + 1;
+        const float4 c    = gT[ci];
+        const float  eSky = abs(zB) * 1e-7;                            // viewZ > 1e7 = sky
+        const float  eRef = max(c.z, eSky);
+        float2 b = c.xy;
 
-    if (c.w < 0.5)                                                 // hole (w <= 0 behind previous camera, NaN, ...): borrow, fade out if little support
-        b = (fw > 1e-4) ? (fs / fw) * saturate(fw * 0.5) : float2(0.0, 0.0);
+        float2 fs = float2(0.0, 0.0); float fw = 0.0;                  // depth-weighted average of valid neighbours
+        float  eN = c.z; float2 bN = b; int2 oN = int2(0, 0);          // nearest valid neighbour
+        [unroll] for (int dy = -1; dy <= 1; dy++)
+        [unroll] for (int dx = -1; dx <= 1; dx++)
+        {
+            if (dx == 0 && dy == 0) continue;
+            const float4 n = gT[ci + dy * TW + dx];
+            const float  w = n.w * saturate(1.0 - abs(n.z - c.z) / (SN_FILL_REL * eRef));
+            fs += w * n.xy; fw += w;
+            if (n.w > 0.5 && n.z > eN) { eN = n.z; bN = n.xy; oN = int2(dx, dy); }
+        }
+
+        sTot = 1;
+        if (c.w < 0.5)                                                 // hole (w <= 0 behind previous camera, NaN, ...): borrow, fade out if little support
+        {
+            if (fw > 1e-4) b = (fs / fw) * saturate(fw * 0.5);
+            else { b = float2(0.0, 0.0); sUnfill = 1; }
+        }
 
 #if SN_DILATE
-    if (eN > c.z)                                                  // a nearer valid neighbour: foreground silhouette?
-    {
-        const float eO  = gT[ci - oN.y * TW - oN.x].z;             // opposite neighbour: plane through (eO, c) predicts 2c - eO at the candidate
-        const float thr = SN_EDGE_REL * eRef;
-        if ((eN - c.z) > thr && (eN - (2.0 * c.z - eO)) > thr) b = bN;   // real step, not just a slanted surface
-    }
+        if (eN > c.z)                                                  // a nearer valid neighbour: foreground silhouette?
+        {
+            const float eO  = gT[ci - oN.y * TW - oN.x].z;             // opposite neighbour: plane through (eO, c) predicts 2c - eO at the candidate
+            const float thr = SN_EDGE_REL * eRef;
+            if ((eN - c.z) > thr && (eN - (2.0 * c.z - eO)) > thr) { b = bN; sDil = 1; }   // real step, not just a slanted surface
+        }
 #endif
 
-    b *= Fade(b);                                                  // soft falloff (C1), replaces the hard 0.5 cut
-    O[t.xy] = float2(-b.x * 0.5 * dim.x * sgn.x, b.y * 0.5 * dim.y * sgn.y);
+        const float fd = Fade(b);                                      // soft falloff (C1), replaces the hard 0.5 cut
+        if (length(b) > 1e-4) { if (fd < 0.9) sFaded = 1; if (fd < 0.05) sKill = 1; }
+        b *= fd;
+        O[t.xy] = float2(-b.x * 0.5 * dim.x * sgn.x, b.y * 0.5 * dim.y * sgn.y);
+    }
+
+    // ---- statistics: LDS atomics inside the group, then ONE global atomic per counter and group (uniform control flow: the barrier is reached by every thread)
+    if (cHole) InterlockedAdd(gS[1], cHole);
+    if (cRej)  InterlockedAdd(gS[6], cRej);
+    if (cRep)  InterlockedAdd(gS[7], cRep);
+    if (sTot)   InterlockedAdd(gS[0], sTot);
+    if (sUnfill) InterlockedAdd(gS[2], sUnfill);
+    if (sDil)   InterlockedAdd(gS[3], sDil);
+    if (sFaded) InterlockedAdd(gS[4], sFaded);
+    if (sKill)  InterlockedAdd(gS[5], sKill);
+    GroupMemoryBarrierWithGroupSync();
+    if (gi < 8) { const uint v = gS[gi]; if (v != 0) InterlockedAdd(ST[((gid.x * 7 + gid.y * 13) & 15) * 8 + gi], v); }
 }
