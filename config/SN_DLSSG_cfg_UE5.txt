@@ -94,6 +94,13 @@ brainlearn=1
 # brainload : brain v1. 1 = the injector learns what its own periodic jobs (buffer prune, DLSS-G state poll, refresh-rate query, frame statistics) cost on this PC and runs them in calm frames,
 #             within a small time budget. Every job has a hard maximum wait; only WHEN internal jobs run changes. 0 = fixed cadence as before. Needs brain=1. Menu > Brain switches it live.
 brainload=1
+# brainstats : 1.1.9 (Cortex). 1 = the motion-vector shader counts what it did to every pixel (no vector, hole that could not be filled, dilated, faded, faded away,
+#              engine velocity rejected, camera-reprojected). The counters are read back from the GPU a few frames later (no stall, no extra pass) and shown in the
+#              hologram page (Quality line) and in the log ("Cortex quality" about every 10 s). Measurement only, works with brain=0 as well, so brain=0 and brain=1 can be compared.
+brainstats=1
+# ezda : 1.1.9 (Cortex / E.Z.D.A.). 1 = new pipelines of the game are packed and written to SN_DLSSG_psocache.bin in small slices on calm frames, all at once while the game
+#        is not presenting frames (loading screen), and always after at most 60 s or 48 MB waiting. 0 = the old fixed 15 s cadence. Needs brain=1 (alias: cortex=1).
+ezda=1
 overlayblock=1
 overlayhook=1
 autosave=1
