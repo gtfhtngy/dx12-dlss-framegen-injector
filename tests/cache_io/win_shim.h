@@ -12,6 +12,7 @@
 #include <shared_mutex>
 #include <atomic>
 #include <algorithm>
+#include "../../src/ezda.h"
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -48,10 +49,13 @@ static BOOL CloseHandle(HANDLE h) { return close(FD(h)) == 0; }
 static BOOL MoveFileExW(LPCWSTR a, LPCWSTR b, DWORD) { return rename(Nar(a).c_str(), Nar(b).c_str()) == 0; }
 static BOOL DeleteFileW(LPCWSTR a) { return unlink(Nar(a).c_str()) == 0; }
 static DWORD GetTickCount() { return 0; }
+static unsigned long long GetTickCount64() { return 1000; }
+static BOOL QueryPerformanceFrequency(LARGE_INTEGER* f) { f->QuadPart = 1000000; return 1; }
+static BOOL QueryPerformanceCounter(LARGE_INTEGER* c) { static long long t = 0; c->QuadPart = t += 10; return 1; }
 static void Sleep(DWORD) {}
 static DWORD GetLastError() { return 5; }
 static int g_logQuiet = 1;
 static void Log(const char* f, ...) { if (g_logQuiet) return; va_list a; va_start(a, f); vprintf(f, a); va_end(a); printf("\n"); }
 static void LogW(const wchar_t*) {}
-struct Cfg { int psoCache = 1, psoCacheMB = 384, cacheCompress = 1; }; static Cfg g_cfg;
+struct Cfg { int psoCache = 1, psoCacheMB = 384, cacheCompress = 1, brain = 1, ezda = 1; }; static Cfg g_cfg;
 static BOOL CreateDirectoryW(LPCWSTR a, void*) { return mkdir(Nar(a).c_str(), 0755) == 0; }
