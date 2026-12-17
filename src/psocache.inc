@@ -43,6 +43,9 @@ static std::atomic<bool> g_psoReady{ false };                  // the cache file
 static HANDLE g_psoReadyEv = nullptr;
 static std::atomic<size_t> g_psoBytes{ 0 }, g_psoRawBytes{ 0 };   // bytes held in RAM (stored form) / the same pipelines unpacked
 static std::atomic<long> g_psoHit{ 0 }, g_psoNew{ 0 }, g_psoRejected{ 0 }, g_psoSkipFull{ 0 }, g_psoSeen{ 0 }, g_psoCorrupt{ 0 };
+// 1.1.9 Cortex / E.Z.D.A. (ezda.h): the cache thread asks the policy WHEN to pack + append; the render thread publishes how calm the game is (state: ezda::calm, ezda::pendBytes ...).
+static double PcUs() { static LARGE_INTEGER f = {}; if (!f.QuadPart) QueryPerformanceFrequency(&f); LARGE_INTEGER c; QueryPerformanceCounter(&c); return 1e6 * (double)c.QuadPart / (double)(f.QuadPart ? f.QuadPart : 1); }
+static void PsoRecountPendingLocked() { size_t b = 0; for (auto& e : g_psoPending) b += e.second->size(); ezda::pendBytes = b; if (!b) ezda::pendSince = 0; else if (!ezda::pendSince.load()) ezda::pendSince = GetTickCount64(); }   // g_psoQMx held
 static int g_psoFileVer = 0;                                   // format version of the file we append to (touched only by the cache thread)
 static void SubSat(std::atomic<size_t>& a, size_t v) { size_t c = a.load(); while (!a.compare_exchange_weak(c, c > v ? c - v : 0)) {} }
 static std::wstring g_psoPath; static uint64_t g_psoGpuKey = 0; static bool g_psoFileOk = false;
@@ -122,6 +125,7 @@ static void PsoStore(uint64_t key, ID3D12PipelineState* pso) {
     if (!pso || !key) return;
     const size_t cap = (size_t)g_cfg.psoCacheMB << 20;
     if (g_psoBytes.load() >= cap) { long n = ++g_psoSkipFull; if (n == 1) Log("pso-cache: size limit (%d MB) reached - new pipelines are no longer stored (raise psocachemb or delete SN_DLSSG_psocache.bin)", g_cfg.psoCacheMB); return; }
+    struct StoreTimer { double t0 = PcUs(); ~StoreTimer() { const uint64_t us = (uint64_t)(PcUs() - t0); ezda::storeUs += us; ezda::storeN++; uint64_t m = ezda::storeMaxUs.load(); while (us > m && !ezda::storeMaxUs.compare_exchange_weak(m, us)) {} } } stTimer;   // 1.1.9: measured, not changed
     ID3DBlob* b = nullptr; if (FAILED(pso->GetCachedBlob(&b)) || !b) return;
     size_t n = b->GetBufferSize();
     if (n == 0 || n > (32u << 20)) { b->Release(); return; }
@@ -129,7 +133,7 @@ static void PsoStore(uint64_t key, ID3D12PipelineState* pso) {
     PsoBlobPtr p = v; PsoEntry e; e.data = p; e.raw = (uint32_t)n; e.method = snpack::kStored;       // stays raw until the cache thread has packed it (a few seconds)
     { std::unique_lock<std::shared_mutex> lk(g_psoMx); if (!g_psoMap.emplace(key, e).second) return; }
     g_psoBytes += n; g_psoRawBytes += n; g_psoNew++;
-    { std::lock_guard<std::mutex> lk(g_psoQMx); g_psoPending.emplace_back(key, p); }
+    { std::lock_guard<std::mutex> lk(g_psoQMx); g_psoPending.emplace_back(key, p); if (ezda::pendBytes.fetch_add(n) == 0) ezda::pendSince = GetTickCount64(); }
 }
 // cache thread only: packs one raw entry.  Returns false (= keep it raw) when disabled, tiny, or it does not shrink by at least 1/16.
 static bool PsoPackEntry(snpack::Packer& pk, std::vector<uint8_t>& scratch, const PsoEntry& e, PsoEntry& out) {
@@ -210,9 +214,15 @@ static void PsoLoadFile() {
     Log("pso-cache: no writable location (game folder read-only and no LOCALAPPDATA?) - the pipeline cache is kept in memory only");
 }
 // appender: packs the new blobs (RAM, and file when there is one) and appends them as v2 records
-static void PsoFlush(snpack::Packer& pk) {
+static void PsoFlush(snpack::Packer& pk, size_t budget = (size_t)-1) {   // 1.1.9: budget = raw bytes this call may take (E.Z.D.A. slices); the rest stays queued, in order
     std::vector<std::pair<uint64_t, PsoBlobPtr>> q;
-    { std::lock_guard<std::mutex> lk(g_psoQMx); q.swap(g_psoPending); }
+    { std::lock_guard<std::mutex> lk(g_psoQMx); q.swap(g_psoPending);
+      if (budget != (size_t)-1 && !q.empty()) {
+          size_t take = 0, acc = 0; while (take < q.size() && (take == 0 || acc + q[take].second->size() <= budget)) { acc += q[take].second->size(); take++; }
+          if (take < q.size()) { g_psoPending.assign(q.begin() + take, q.end()); q.resize(take); }
+      }
+      { std::vector<std::pair<uint64_t, PsoBlobPtr>> back; back.swap(g_psoPending); g_psoPending.swap(back); }
+      PsoRecountPendingLocked(); }
     if (q.empty()) return;
     HANDLE h = INVALID_HANDLE_VALUE;                      // no file (read-only location): the blobs are still packed in RAM, so psocachemb goes just as far
     if (g_psoFileOk) { h = CreateFileW(g_psoPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr); if (h == INVALID_HANDLE_VALUE) Log("pso-cache: cannot append to the cache file (0x%08X)", (unsigned)GetLastError()); }
@@ -253,7 +263,7 @@ static void PsoCompact(snpack::Packer& pk) {
     if (ok && MoveFileExW(tmp.c_str(), g_psoPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         g_psoFileVer = 2;
         { std::lock_guard<std::mutex> lk(g_psoQMx);       // pipelines stored while we were writing and already part of the snapshot are in the new file: do not append them a second time
-            g_psoPending.erase(std::remove_if(g_psoPending.begin(), g_psoPending.end(), [&](const std::pair<uint64_t, PsoBlobPtr>& e) { auto it = inFile.find(e.first); return it != inFile.end() && it->second == e.second.get(); }), g_psoPending.end()); }
+            g_psoPending.erase(std::remove_if(g_psoPending.begin(), g_psoPending.end(), [&](const std::pair<uint64_t, PsoBlobPtr>& e) { auto it = inFile.find(e.first); return it != inFile.end() && it->second == e.second.get(); }), g_psoPending.end()); PsoRecountPendingLocked(); }
         Log("pso-cache: converted to the compressed v2 format: %u pipelines, %u MB unpacked -> %u MB on disk (%.0f%%) in %u ms", (unsigned)snap.size(), (unsigned)(rawBytes >> 20), (unsigned)(outBytes >> 20), rawBytes ? 100.0 * (double)outBytes / (double)rawBytes : 100.0, (unsigned)(GetTickCount() - t0));
     } else { DeleteFileW(tmp.c_str()); static std::atomic<bool> once{ false }; if (!once.exchange(true)) Log("pso-cache: format conversion failed (disk full?) - the old file is kept, will retry"); }
 }
@@ -269,11 +279,26 @@ static DWORD WINAPI PsoCacheThread(LPVOID) {
     } catch (...) { Log("pso-cache: exception while loading (ignored)"); }
     g_psoReady = true; SetEvent(g_psoReadyEv);
     snpack::Packer packer;                              // work tables of the compressor (owned by this thread only)
+    ezda::Policy pol;
     for (;;) {                                          // appender: new pipelines are packed + written in the background, never on a render / RHI thread
-        Sleep(g_psoFileOk && g_psoFileVer != 2 ? 3000 : 15000);
+        const bool ez = g_cfg.brain != 0 && g_cfg.ezda != 0;     // 1.1.9: E.Z.D.A. decides WHEN (ezda.h). Off = the old fixed 15 s cadence, everything at once
+        const bool compacting = g_psoFileOk && g_psoFileVer != 2;
+        Sleep(compacting ? 3000 : ez ? 250 : 15000);
         try {
-            if (g_psoFileOk && g_psoFileVer != 2) PsoCompact(packer);        // old v1 file: convert it (the entries stay usable in RAM the whole time)
-            else { size_t pend; { std::lock_guard<std::mutex> lk(g_psoQMx); pend = g_psoPending.size(); } if (pend) PsoFlush(packer); }
+            if (compacting) PsoCompact(packer);        // old v1 file: convert it (the entries stay usable in RAM the whole time)
+            else if (!ez) { size_t pend; { std::lock_guard<std::mutex> lk(g_psoQMx); pend = g_psoPending.size(); } if (pend) { PsoFlush(packer); ezda::legacy++; } }
+            else for (int slice = 0; slice < 64; slice++) {            // a whole wake-up is bounded: at most 64 slices, then back to sleep (a calm spell can be over by then)
+                const uint64_t now = GetTickCount64(), since = ezda::pendSince.load(), last = ezda::frameTick.load();
+                ezda::Inputs in; in.pendBytes = ezda::pendBytes.load(); in.ageMs = (in.pendBytes && since) ? now - since : 0; in.calmFrames = ezda::calm.load();
+                in.sinceFrameMs = last ? now - last : ~0ull;
+                const ezda::Verdict v = ezda::Decide(pol, in);
+                if (!v.run) break;
+                ezda::runs[v.why]++; ezda::slices++;
+                PsoFlush(packer, v.budget);
+                if (v.budget == (size_t)-1) break;         // everything went out
+                Sleep(1);                                  // a slice is a slice: let the game thread have the core between two of them
+                if (ezda::calm.load() < pol.calmNeed) break; // the calm spell is over
+            }
         } catch (...) {}
     }
     return 0;
