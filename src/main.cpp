@@ -14,7 +14,7 @@
 //      HUD-less copy of the back buffer) every frame, sets Streamline common constants, Reflex/PCL markers and
 //      DLSS-G options (mode on, numFramesToGenerate = mult-1).
 // NOT verified on hardware by the author of this file - see README for the staged bring-up (stage=1,2,3).
-#define SN_VERSION "1.1.8"
+#define SN_VERSION "1.1.9"
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -1023,6 +1023,7 @@ static void DeferRelease(ID3D12GraphicsCommandList* cl, ID3D12CommandAllocator* 
 }
 
 // ------------------------------------------------------------------ MV compute pass: UE4 velocity (R16G16_UNORM, 0 = static) + depth + ClipToPrevClip -> pixel MVs (R16G16_FLOAT) + depth copy (R32_FLOAT)
+#include "ezda.h"   // 1.1.9: E.Z.D.A. policy (pure C++): when the pipeline-cache packer / writer may work
 #include "brain.h"   // 1.1.8: brain v0 (pure C++): camera-motion sensor + safe adaptive MV falloff; brain v1: learned camera predictor + learned load governor
 static brain::Brain g_brain; static brain::Snapshot g_brainSnap; static brain::Sense g_brainIn;   // g_brainIn: per-frame flags filled in OnPresentBegin, the matrix part is added inside RunMvPass
 static brain::Governor g_gov; static brain::GovSnapshot g_govSnap;   // brain v1: learned load governor (cadence of the injector's own housekeeping jobs)
@@ -1044,6 +1045,11 @@ static ID3D12Resource* g_mvOutA[MV_BUFSETS] = {}; static ID3D12Resource* g_depth
 static const int MV_RING = 8;
 static ID3D12CommandAllocator* g_ringAl[MV_RING] = {}; static ID3D12GraphicsCommandList* g_ringCl[MV_RING] = {}; static UINT64 g_ringVal[MV_RING] = {};
 static ID3D12Fence* g_ringFence = nullptr; static UINT64 g_fenceNext = 0; static int g_ringPos = 0;
+// 1.1.9 Cortex: quality statistics of the MV shader (u2). ONE cumulative buffer (never reset, UAV state between frames) + a ring of readback buffers that are read a few frames later (fence-checked, never a stall).
+static const int MV_DESC = 5;                        // descriptors per slot: t0 t1 u0 u1 u2
+static const int ST_RB = 4; static const UINT ST_BYTES = brain::kQBins * 8 * 4;
+static ID3D12Resource* g_stBuf = nullptr; static ID3D12Resource* g_stRb[ST_RB] = {}; static UINT64 g_stRbVal[ST_RB] = {}; static unsigned g_stRbSeq[ST_RB] = {}; static unsigned g_stSeq = 0, g_stDone = 0; static int g_stRbPos = 0;
+static long g_stHarvested = 0, g_stSkipped = 0;
 static std::vector<std::pair<ID3D12Resource*, int>> g_deferredRes; static std::mutex g_deferredResMx;
 static void DeferResRelease(ID3D12Resource* r) { if (!r) return; std::lock_guard<std::mutex> lk(g_deferredResMx); g_deferredRes.push_back({ r, g_frame.load() }); }
 static void FlushDeferredRes() {
@@ -1065,7 +1071,7 @@ static bool InitMvPass(UINT W, UINT H) {
     g_mvFailed = true; DWORD tInit = GetTickCount();
     if (!EnsureMvPipeline(g_device)) return false;   // shaders come from the pre-built cache (compiled at run time only if there is none)
     HRESULT hr = S_OK;
-    D3D12_DESCRIPTOR_HEAP_DESC hd = {}; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 4 * MV_SETS; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {}; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = MV_DESC * MV_SETS; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (!g_mvHeap && FAILED(g_device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void**)&g_mvHeap))) { Log("MV: heap failed"); return false; }
     g_mvInc = g_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -1080,6 +1086,16 @@ static bool InitMvPass(UINT W, UINT H) {
         if (FAILED(hr)) { Log("MV: depth texture 0x%08X", (unsigned)hr); break; }
     }
     if (FAILED(hr)) { for (int i = 0; i < MV_BUFSETS; i++) { if (nm[i]) nm[i]->Release(); if (nd[i]) nd[i]->Release(); } return false; }
+    if (!g_stBuf) {   // 1.1.9: statistics buffer (independent of the resolution). Failure is not fatal: a NULL UAV is bound instead (shader writes are discarded)
+        D3D12_RESOURCE_DESC bd = {}; bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = ST_BYTES; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.Format = DXGI_FORMAT_UNKNOWN; bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR; bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        if (FAILED(g_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, __uuidof(ID3D12Resource), (void**)&g_stBuf))) { g_stBuf = nullptr; Log("Cortex: statistics buffer could not be created (quality statistics off)"); }
+        else {
+            D3D12_HEAP_PROPERTIES rp = {}; rp.Type = D3D12_HEAP_TYPE_READBACK; D3D12_RESOURCE_DESC rb = bd; rb.Flags = D3D12_RESOURCE_FLAG_NONE;
+            for (int i = 0; i < ST_RB; i++) if (FAILED(g_device->CreateCommittedResource(&rp, D3D12_HEAP_FLAG_NONE, &rb, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), (void**)&g_stRb[i]))) g_stRb[i] = nullptr;
+            for (int i = 0; i < ST_RB; i++) g_stRbVal[i] = 0;
+            g_brain.q.Reset(); Log("Cortex: quality statistics ready (%u bytes on the GPU, %d readback buffers)", (unsigned)ST_BYTES, ST_RB);
+        }
+    }
     // resolution change: the old buffers may still be in use by the GPU -> released a few frames later (v13 leaked them)
     for (int i = 0; i < MV_BUFSETS; i++) { DeferResRelease(g_mvOutA[i]); DeferResRelease(g_depthOutA[i]); g_mvOutA[i] = nm[i]; g_depthOutA[i] = nd[i]; g_setFirst[i] = true; }
     g_mvOut = g_mvOutA[0]; g_depthOut = g_depthOutA[0];
@@ -1109,6 +1125,21 @@ static bool DepthViewOk(DXGI_FORMAT res) {
     case DXGI_FORMAT_R32G8X24_TYPELESS: case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: case DXGI_FORMAT_R32_TYPELESS: case DXGI_FORMAT_D32_FLOAT:
     case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_D24_UNORM_S8_UINT: case DXGI_FORMAT_R16_TYPELESS: case DXGI_FORMAT_D16_UNORM: return true;
     default: return false; }
+}
+// 1.1.9 Cortex: read back every statistics snapshot whose fence has completed (oldest first). Never waits; a slot that is not done yet is simply looked at again next frame.
+static void HarvestMvStats() {
+    if (!g_stBuf || !g_ringFence) return;
+    for (int guard = 0; guard < ST_RB; guard++) {
+        int best = -1; const UINT64 done = g_ringFence->GetCompletedValue();
+        for (int i = 0; i < ST_RB; i++) if (g_stRb[i] && g_stRbVal[i] != 0 && done >= g_stRbVal[i] && (best < 0 || (int)(g_stRbSeq[i] - g_stRbSeq[best]) < 0)) best = i;
+        if (best < 0) return;
+        void* ptr = nullptr; D3D12_RANGE rr = { 0, ST_BYTES };
+        if (SUCCEEDED(g_stRb[best]->Map(0, &rr, &ptr)) && ptr) {
+            uint32_t tmp[brain::kQBins * 8]; memcpy(tmp, ptr, sizeof tmp); D3D12_RANGE wr = { 0, 0 }; g_stRb[best]->Unmap(0, &wr);
+            try { if (g_brain.q.Feed(tmp)) g_stHarvested++; } catch (...) {}
+        }
+        g_stRbVal[best] = 0;
+    }
 }
 // Builds a private command list, runs the MV pass on the game's queue. Returns true if g_mvOut/g_depthOut were refreshed.
 static bool RunMvPass(UINT W, UINT H, UINT VW, UINT VH, ID3D12Resource* vel, ID3D12Resource* depth) {   // W/H = size of the game's buffers (allocation), VW/VH = real view rect inside them (v20)
@@ -1169,7 +1200,7 @@ static bool RunMvPass(UINT W, UINT H, UINT VW, UINT VH, ID3D12Resource* vel, ID3
     }
     if (nb) oResBarrier(cl, nb, pre);
     if (!firstUse) { D3D12_RESOURCE_BARRIER u[2] = {}; for (int i = 0; i < 2; i++) { u[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; u[i].Transition.pResource = i ? g_depthOut : g_mvOut; u[i].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES; u[i].Transition.StateBefore = kOutState; u[i].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS; } oResBarrier(cl, 2, u); }
-    int slot = (g_mvSlot++) % MV_SETS; UINT64 base = (UINT64)slot * 4 * g_mvInc;
+    int slot = (g_mvSlot++) % MV_SETS; UINT64 base = (UINT64)slot * MV_DESC * g_mvInc;
     D3D12_CPU_DESCRIPTOR_HANDLE c = CpuStart(g_mvHeap); c.ptr += (SIZE_T)base;
     D3D12_GPU_DESCRIPTOR_HANDLE g = GpuStart(g_mvHeap); g.ptr += base;
     D3D12_SHADER_RESOURCE_VIEW_DESC sv = {}; sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; sv.Texture2D.MipLevels = 1;
@@ -1177,9 +1208,12 @@ static bool RunMvPass(UINT W, UINT H, UINT VW, UINT VH, ID3D12Resource* vel, ID3
     c.ptr += g_mvInc; sv.Format = DepthSrvFormat(ResDesc(depth).Format); g_device->CreateShaderResourceView(depth, &sv, c);
     c.ptr += g_mvInc; D3D12_UNORDERED_ACCESS_VIEW_DESC uv = {}; uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D; uv.Format = DXGI_FORMAT_R16G16_FLOAT; g_device->CreateUnorderedAccessView(g_mvOut, nullptr, &uv, c);
     c.ptr += g_mvInc; uv.Format = DXGI_FORMAT_R32_FLOAT; g_device->CreateUnorderedAccessView(g_depthOut, nullptr, &uv, c);
+    { c.ptr += g_mvInc; D3D12_UNORDERED_ACCESS_VIEW_DESC su = {}; su.ViewDimension = D3D12_UAV_DIMENSION_BUFFER; su.Format = DXGI_FORMAT_UNKNOWN; su.Buffer.NumElements = brain::kQBins * 8; su.Buffer.StructureByteStride = 4;
+      g_device->CreateUnorderedAccessView(g_stBuf, nullptr, &su, c); }   // 1.1.9: statistics (g_stBuf == nullptr -> a NULL UAV: the shader's writes are discarded)
     struct { float m[16]; UINT dimP, fdimP; float sx, sy; float zA, zB; float f0, f1; } k; static_assert(sizeof k == 24 * 4, "24 root dwords");
     { std::lock_guard<std::mutex> lk(g_cam.camMx); memcpy(k.m, g_cam.c2p, sizeof k.m); MvDepthParams(g_cam.vtcNoAA, k.zA, k.zB); }
     k.dimP = VW | (VH << 16); k.fdimP = W | (H << 16); k.sx = (float)g_cfg.mvSX; k.sy = (float)g_cfg.mvSY;   // sizes < 65536
+    if (g_cfg.brainStats) HarvestMvStats();   // 1.1.9: quality statistics of earlier frames (the fence says which are complete)
     {   // 1.1.8 brain v0: the falloff window of the shader. try/catch: the brain must never be able to break the MV pass -> any problem = the fixed 1.1.7 values
         k.f0 = 0.35f; k.f1 = 1.0f;
         try {
@@ -1188,7 +1222,10 @@ static bool RunMvPass(UINT W, UINT H, UINT VW, UINT VH, ID3D12Resource* vel, ID3
             if (std::isfinite(bo.f0) && std::isfinite(bo.f1) && bo.f1 > bo.f0) { k.f0 = bo.f0; k.f1 = bo.f1; }
             static int s_bn = 0, s_bl = 0;   // log: every mode change (first 40) + one summary line about every 10 s of MV frames
             if ((g_brain.mode != pm && s_bn++ < 40) || (++s_bl % 600) == 0)
-                Log("Brain: %s cam=%.3f fall0=%.3f fall1=%.3f adapted=%d%% safe-holds=%d learn=%d predictor %s rms-error=%.4f (frame %d)", g_brain.mode == brain::MODE_OFF ? "OFF" : g_brain.mode == brain::MODE_SAFE ? "SAFE" : "ADAPT", g_brain.lastCam, k.f0, k.f1, (int)g_brainSnap.adaptedPct, (int)g_brainSnap.troubleHolds, (int)g_brainSnap.learnOn, g_brainSnap.predReady ? "ready" : "learning", (double)g_brainSnap.predErr, bs.frame);
+                Log("Cortex: %s cam=%.3f fall0=%.3f fall1=%.3f adapted=%d%% safe-holds=%d learn=%d predictor %s rms-error=%.4f (frame %d)", g_brain.mode == brain::MODE_OFF ? "OFF" : g_brain.mode == brain::MODE_SAFE ? "SAFE" : "ADAPT", g_brain.lastCam, k.f0, k.f1, (int)g_brainSnap.adaptedPct, (int)g_brainSnap.troubleHolds, (int)g_brainSnap.learnOn, g_brainSnap.predReady ? "ready" : "learning", (double)g_brainSnap.predErr, bs.frame);
+            { static int s_ql = 0; if (g_cfg.brainStats && g_brain.q.Ready() && (++s_ql % 600) == 0)   // 1.1.9: ~10 s of MV frames: what the shader did to the pixels (compare brain=1 against brain=0 in the same scene)
+                Log("Cortex quality [cortex=%d]: no-MV %.2f%% unfilled %.2f%% dilated %.2f%% faded %.2f%% faded-away %.2f%% velocity-rejected %.2f%% reprojected %.1f%% | LOST %.2f%% (of %u pixels/frame, %ld samples, %ld skipped)", g_cfg.brain ? 1 : 0,
+                    100.0 * g_brainSnap.qHole, 100.0 * g_brainSnap.qUnfill, 100.0 * g_brainSnap.qDil, 100.0 * g_brainSnap.qFaded, 100.0 * g_brainSnap.qKill, 100.0 * g_brainSnap.qRej, 100.0 * g_brainSnap.qReproj, 100.0 * g_brainSnap.qLost, (unsigned)g_brain.q.lastTotal, g_stHarvested, g_stSkipped); }
         } catch (...) { k.f0 = 0.35f; k.f1 = 1.0f; }
     }
     ID3D12DescriptorHeap* hh[1] = { g_mvHeap }; cl->SetDescriptorHeaps(1, hh);
@@ -1197,10 +1234,23 @@ static bool RunMvPass(UINT W, UINT H, UINT VW, UINT VH, ID3D12Resource* vel, ID3
     cl->Dispatch((W + 15) / 16, (H + 7) / 8, 1);   // v22: whole buffer (the part outside the view rect is zeroed by the shader)
     D3D12_RESOURCE_BARRIER o[2] = {}; for (int i = 0; i < 2; i++) { o[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; o[i].Transition.pResource = i ? g_depthOut : g_mvOut; o[i].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES; o[i].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS; o[i].Transition.StateAfter = kOutState; }
     oResBarrier(cl, 2, o);
+    int rbSlot = -1;   // 1.1.9: snapshot of the cumulative statistics -> a free readback buffer (if none is free the frame is simply not sampled)
+    if (g_stBuf && g_cfg.brainStats && g_ringFence) {
+        for (int i = 0; i < ST_RB; i++) { const int sx = (g_stRbPos + i) % ST_RB; if (g_stRb[sx] && g_stRbVal[sx] == 0) { rbSlot = sx; break; } }
+        if (rbSlot >= 0) {
+            D3D12_RESOURCE_BARRIER sb = {}; sb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; sb.Transition.pResource = g_stBuf; sb.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            sb.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS; sb.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE; oResBarrier(cl, 1, &sb);
+            cl->CopyBufferRegion(g_stRb[rbSlot], 0, g_stBuf, 0, ST_BYTES);
+            sb.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE; sb.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS; oResBarrier(cl, 1, &sb);
+        } else g_stSkipped++;
+    }
     if (nb) oResBarrier(cl, nb, post);
     cl->Close();
     ID3D12CommandList* lists[1] = { cl }; oExec(g_queue, 1, lists);
-    if (ringSlot >= 0) { g_ringVal[ringSlot] = ++g_fenceNext; g_queue->Signal(g_ringFence, g_ringVal[ringSlot]); } else DeferRelease(cl, al);
+    UINT64 sigV = 0;
+    if (ringSlot >= 0) { g_ringVal[ringSlot] = ++g_fenceNext; sigV = g_ringVal[ringSlot]; g_queue->Signal(g_ringFence, sigV); }
+    else { DeferRelease(cl, al); if (rbSlot >= 0) { sigV = ++g_fenceNext; g_queue->Signal(g_ringFence, sigV); } }   // one-off list: a signal only for the statistics readback
+    if (rbSlot >= 0) { if (sigV) { g_stRbVal[rbSlot] = sigV; g_stRbSeq[rbSlot] = ++g_stSeq; g_stRbPos = (rbSlot + 1) % ST_RB; } }
     if (s_log++ < 3) Log("MV pass submitted: frame=%d slot=%d buffer %ux%u view %ux%u transitions=%u c2p diag=%.5f %.5f %.5f %.5f", g_frame.load(), slot, W, H, VW, VH, nb, k.m[0], k.m[5], k.m[10], k.m[15]);
     return true;
 }
@@ -1517,7 +1567,14 @@ static FrameCtx OnPresentBeginCore(IDXGISwapChain* sc) {
       if (dtMs > 0.0 && dtMs < 1000.0) s_ema += (dtMs - s_ema) * 0.05;
       if (dtMs > 200.0) s_stallHold = 10;   // 1.1.2: the game is re-creating its render targets right now: do not touch its (possibly just destroyed / re-used) depth buffer, do not feed DLSS-G a half-built frame
       if (dtMs > 250.0) { g_forceReset = true; static int nh = 0; if (nh++ < 20) Log("hitch %.0f ms at frame %d -> frame generation reset", dtMs, fr); }   // after a long stall the history is useless
-      g_gov.enabled = g_cfg.brain != 0 && g_cfg.brainLoad != 0; g_gov.Frame(fr, dtMs, s_ema);   // brain v1: learned load governor (pure math, a few dozen flops)
+      g_gov.enabled = g_cfg.brain != 0 && g_cfg.brainLoad != 0; g_gov.Frame(fr, dtMs, s_ema);
+      { if (g_cfg.brain && g_cfg.ezda) ezda::calm.store(g_gov.Calm() ? ezda::calm.load() + 1 : 0);   // 1.1.9 E.Z.D.A.: how calm is the game right now (read by the pipeline-cache thread)
+        ezda::frameTick.store(GetTickCount64());
+        if (fr > 0 && (fr % 3000) == 0 && g_cfg.brain && g_cfg.ezda) {
+            const uint64_t nowT = GetTickCount64(), sinceT = ezda::pendSince.load(); const long n = ezda::storeN.load();
+            Log("E.Z.D.A.: archive runs calm %ld idle %ld deadline %ld memory %ld (fixed-cadence runs %ld) | slices %ld | waiting %u KB (oldest %.1f s) | PsoStore on the game thread: %ld stores, avg %.3f ms, max %.3f ms (frame %d)",
+                ezda::runs[ezda::R_CALM].load(), ezda::runs[ezda::R_IDLE].load(), ezda::runs[ezda::R_DEADLINE].load(), ezda::runs[ezda::R_MEMORY].load(), ezda::legacy.load(), ezda::slices.load(),
+                (unsigned)(ezda::pendBytes.load() >> 10), (ezda::pendBytes.load() && sinceT) ? (double)(nowT - sinceT) / 1000.0 : 0.0, n, n ? (double)ezda::storeUs.load() / 1000.0 / (double)n : 0.0, (double)ezda::storeMaxUs.load() / 1000.0, fr); } }   // brain v1: learned load governor (pure math, a few dozen flops)
       if ((fr % 30) == 0) g_gov.Publish(g_govSnap);
       if (g_gov.enabled && fr > 0 && (fr % 3000) == 0) Log("Governor: pressure=%.2f jitter=%.2f credit=%.2fms own-jobs=%.3f ms/s | learned cost ms prune=%.3f state=%.3f refresh=%.3f rate=%.3f | runs %d/%d/%d/%d deferred %d/%d/%d/%d forced %d/%d/%d/%d (frame %d)", (double)g_govSnap.pressure, (double)g_govSnap.jitter, (double)g_govSnap.credit, (double)g_govSnap.spentMsPerSec, (double)g_govSnap.cost[0], (double)g_govSnap.cost[1], (double)g_govSnap.cost[2], (double)g_govSnap.cost[3], g_govSnap.runs[0], g_govSnap.runs[1], g_govSnap.runs[2], g_govSnap.runs[3], g_govSnap.defers[0], g_govSnap.defers[1], g_govSnap.defers[2], g_govSnap.defers[3], g_govSnap.forced[0], g_govSnap.forced[1], g_govSnap.forced[2], g_govSnap.forced[3], fr); }
     FlushDeferredRes();
