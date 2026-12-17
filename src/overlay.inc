@@ -19,7 +19,7 @@ static inline double OvNowMs() { if (!g_ovQf.QuadPart) QueryPerformanceFrequency
 static bool OvForegroundIsUs() { HWND h = GetForegroundWindow(); if (!h) return false; DWORD pid = 0; GetWindowThreadProcessId(h, &pid); return pid == GetCurrentProcessId(); }
 
 enum { C_TEXT, C_GREEN, C_YELLOW, C_RED, C_GRAY, C_TITLE };
-enum OvItem { I_FG, I_PRESET, I_MULT, I_TARGET, I_SHOWFPS, I_SHOWFG, I_SHOWFT, I_SHOWGRAPH, I_SHOWVRAM, I_MINFPS, I_REFLEXMODE, I_CAMHOLD, I_CUT, I_MENUDET, I_DYNRES, I_HUDLESS, I_BRAIN, I_BRAINLOAD, I_POS, I_SCALE, I_OPACITY, I_HOLOQ, I_HOLO, I_REPORT, I_BUNDLE, I_CLOSE, I_COUNT };   // v27: preset, output cap, hudless, support zip
+enum OvItem { I_FG, I_PRESET, I_MULT, I_TARGET, I_SHOWFPS, I_SHOWFG, I_SHOWFT, I_SHOWGRAPH, I_SHOWVRAM, I_MINFPS, I_REFLEXMODE, I_CAMHOLD, I_CUT, I_MENUDET, I_DYNRES, I_HUDLESS, I_BRAIN, I_BRAINLOAD, I_BRAINSTATS, I_EZDA, I_POS, I_SCALE, I_OPACITY, I_HOLOQ, I_HOLO, I_REPORT, I_BUNDLE, I_CLOSE, I_COUNT };   // v27: preset, output cap, hudless, support zip
 struct OvGlobals {
     std::atomic<bool> menuOpen{ false }; int sel = 0;
     std::atomic<unsigned> qHead{ 0 }, qTail{ 0 }; unsigned char q[64] = {};
@@ -241,8 +241,10 @@ static void OvAdjust(int item, int dir, bool enter) {
     case I_POS: g_cfg.overlayPos = (g_cfg.overlayPos + (dir >= 0 ? 1 : 3)) % 4; CfgSetInt("overlaypos", g_cfg.overlayPos); break;
     case I_SCALE: g_cfg.overlayScale = StepCycle(kScaleSteps, g_cfg.overlayScale, dir >= 0 ? 1 : -1); CfgSetInt("overlayscale", g_cfg.overlayScale); break;
     case I_OPACITY: g_cfg.overlayOpacity = StepCycle(kOpacitySteps, g_cfg.overlayOpacity, dir >= 0 ? 1 : -1); CfgSetInt("overlayopacity", g_cfg.overlayOpacity); break;
-    case I_BRAIN: tog(g_cfg.brain, "brain", "brain (adaptive MV falloff)"); break;
-    case I_BRAINLOAD: tog(g_cfg.brainLoad, "brainload", "brain load manager (timing of background jobs)"); break;
+    case I_BRAIN: tog(g_cfg.brain, "brain", "Cortex (adaptive MV falloff)"); break;
+    case I_BRAINLOAD: tog(g_cfg.brainLoad, "brainload", "Cortex load manager (timing of background jobs)"); break;
+    case I_BRAINSTATS: tog(g_cfg.brainStats, "brainstats", "Cortex quality statistics"); break;
+    case I_EZDA: tog(g_cfg.ezda, "ezda", "E.Z.D.A. (pipeline archive on calm frames)"); break;
     case I_HOLOQ: g_cfg.holoQuality = (g_cfg.holoQuality + (dir >= 0 ? 1 : 2)) % 3; CfgSetInt("holoquality", g_cfg.holoQuality); break;
     case I_HOLO: if (enter) { g_ov.holoOpen = true; g_ov.holoSel = 0; } break;
     case I_REPORT: if (enter) { HANDLE h = CreateThread(nullptr, 0, OvReportThread, nullptr, 0, nullptr); if (h) CloseHandle(h); OvSay("Debug report is being written next to the game exe: " SN_REPORT_NAME); } break;
@@ -339,11 +341,11 @@ static void OvBuild(std::vector<OvLine>& L) {
               OvLine l = OvMk(OVK_STAT, holo::kNodeName[n], col, sn[stt & 3]); l.on = true; L.push_back(l);
               OvWrap(L, H.detail[n], C_TEXT, 58); if (!H.check[n].empty() && stt != holo::ST_OK) OvWrap(L, "Check: " + H.check[n], C_YELLOW, 58, "       "); }
             { std::string bt; int bc;   // 1.1.8: brain v0 status (the glowing core of the picture)
-              if (!g_cfg.brain) { bt = "OFF - fixed MV fade values (menu > Brain switches it on)"; bc = C_GRAY; }
+              if (!g_cfg.brain) { bt = "OFF - fixed MV fade values (menu > Cortex switches it on)"; bc = C_GRAY; }
               else if (bFrames <= 0) { bt = "waiting for the first motion-vector frame"; bc = C_GRAY; }
               else if (bMode == brain::MODE_SAFE) { bt = Fmt("SAFE - defaults (fade %.2f..%.2f) after a cut / pause / lost camera", (double)g_brainSnap.f0, (double)g_brainSnap.f1); bc = C_YELLOW; }
               else { bt = Fmt("adapting - camera motion %.2f, MV fade %.2f..%.2f (default 0.35..1.00)", (double)g_brainSnap.cam, (double)g_brainSnap.f0, (double)g_brainSnap.f1); bc = C_GREEN; }
-              OvLine l = OvMk(OVK_STAT, "Brain", bc, bt); l.on = true; L.push_back(l);
+              OvLine l = OvMk(OVK_STAT, "Cortex", bc, bt); l.on = true; L.push_back(l);
               if (g_cfg.brain && bFrames > 0) OvWrap(L, Fmt("adapted %d%% of the frames, %d safe hold%s. Only the fade window is touched; FG multiplier and pause limit stay yours.", (int)g_brainSnap.adaptedPct, (int)g_brainSnap.troubleHolds, g_brainSnap.troubleHolds == 1 ? "" : "s"), C_GRAY, 58);
               if (g_cfg.brain && bFrames > 0 && g_cfg.brainLearn) OvWrap(L, g_brainSnap.predReady ? Fmt("camera predictor: learned, typical error %.3f", (double)g_brainSnap.predErr) : std::string("camera predictor: still learning (the plain rule is used meanwhile)"), C_GRAY, 58); }
             { std::string gt; int gc;   // brain v1: load governor status
@@ -352,6 +354,18 @@ static void OvBuild(std::vector<OvLine>& L) {
               else { gt = Fmt("on - pressure %.0f%%, jitter %.0f%%, own jobs %.2f ms/s", (double)g_govSnap.pressure * 100.0, (double)g_govSnap.jitter * 100.0, (double)g_govSnap.spentMsPerSec); gc = C_GREEN; }
               OvLine l = OvMk(OVK_STAT, "Load", gc, gt); l.on = true; L.push_back(l);
               if (g_cfg.brain && g_cfg.brainLoad && g_govSnap.frames > 0) OvWrap(L, Fmt("learned cost (ms): prune %.2f, DLSS-G state %.2f, refresh query %.2f, frame stats %.2f. Only WHEN these internal jobs run is decided; hard maximum wait applies.", (double)g_govSnap.cost[0], (double)g_govSnap.cost[1], (double)g_govSnap.cost[2], (double)g_govSnap.cost[3]), C_GRAY, 58); }
+            { std::string qt; int qc;   // 1.1.9: Cortex quality statistics (what the MV shader did to the pixels)
+              if (!g_cfg.brainStats) { qt = "OFF - no statistics (menu > Cortex)"; qc = C_GRAY; }
+              else if (!g_brainSnap.qReady) { qt = "waiting for the first statistics"; qc = C_GRAY; }
+              else { const double lost = 100.0 * g_brainSnap.qLost; qt = Fmt("vectors lost %.2f%% of the pixels (no support %.2f%%, faded away %.2f%%)", lost, 100.0 * g_brainSnap.qUnfill, 100.0 * g_brainSnap.qKill); qc = lost > 4.0 ? C_YELLOW : C_GREEN; }
+              OvLine l = OvMk(OVK_STAT, "Quality", qc, qt); l.on = true; L.push_back(l);
+              if (g_cfg.brainStats && g_brainSnap.qReady) OvWrap(L, Fmt("camera-reprojected %.0f%%, no vector at decode %.2f%%, silhouette-dilated %.2f%%, partly faded %.2f%%, engine velocity rejected %.2f%%. Measured only: nothing is changed by these numbers. Compare with cortex=0 in the same scene.", 100.0 * g_brainSnap.qReproj, 100.0 * g_brainSnap.qHole, 100.0 * g_brainSnap.qDil, 100.0 * g_brainSnap.qFaded, 100.0 * g_brainSnap.qRej), C_TEXT, 58, "       "); }
+            { std::string et; int ec; const size_t pb = ezda::pendBytes.load();   // 1.1.9: E.Z.D.A. (pipeline archive)
+              if (!g_cfg.psoCache) { et = "pipeline cache is off (psocache=0)"; ec = C_GRAY; }
+              else if (!g_cfg.brain || !g_cfg.ezda) { et = "OFF - new pipelines are saved on the fixed 15 s cadence"; ec = C_GRAY; }
+              else { et = pb ? Fmt("%u KB of new pipelines waiting for a calm moment", (unsigned)(pb >> 10)) : std::string("archive up to date - saves on calm frames"); ec = C_GREEN; }
+              OvLine l = OvMk(OVK_STAT, "E.Z.D.A.", ec, et); l.on = true; L.push_back(l);
+              if (g_cfg.psoCache && g_cfg.brain && g_cfg.ezda) { const long n = ezda::storeN.load(); OvWrap(L, Fmt("saved on calm frames %ld, while loading %ld, deadline %ld, memory %ld. Taking a new pipeline into the cache costs the game thread %.2f ms (max %.2f ms). Hard maximum wait 60 s.", ezda::runs[ezda::R_CALM].load(), ezda::runs[ezda::R_IDLE].load(), ezda::runs[ezda::R_DEADLINE].load(), ezda::runs[ezda::R_MEMORY].load(), n ? (double)ezda::storeUs.load() / 1000.0 / (double)n : 0.0, (double)ezda::storeMaxUs.load() / 1000.0), C_TEXT, 58, "       "); } }
             L.push_back(OvMk(OVK_GAP, "")); L.push_back(OvMk(OVK_HINT, "Left/Right select a node   Enter/Esc back to the menu   (blue = healthy, red = error right now)", C_GRAY));
             return;
         }
@@ -390,9 +404,11 @@ static void OvBuild(std::vector<OvLine>& L) {
         tgl(I_MENUDET, "Full-screen menu detection", g_cfg.menuDetect);
         tgl(I_DYNRES, "Dynamic resolution (auto-detect)", g_cfg.dynRes);
         { std::string vv = g_cfg.hudless == 0 ? "OFF" : g_cfg.hudless == 1 ? Fmt("ON  (draw %d)", g_cfg.hudlessDraw) : g_hc.phase.load() == 4 ? std::string("AUTO: no clear result (see log)") : Fmt("AUTO: learning %d/6 votes", HudCalVotes()); cho(I_HUDLESS, "HUD-less capture", vv); }
-        sec("BRAIN");
-        tgl(I_BRAIN, "Brain: adapt MV fade to camera motion", g_cfg.brain);
-        tgl(I_BRAINLOAD, "Brain: time background jobs to calm frames", g_cfg.brainLoad);
+        sec("CORTEX");
+        tgl(I_BRAIN, "Cortex: adapt MV fade to camera motion", g_cfg.brain);
+        tgl(I_BRAINLOAD, "Cortex: time background jobs to calm frames", g_cfg.brainLoad);
+        tgl(I_BRAINSTATS, "Cortex: measure picture quality (GPU stats)", g_cfg.brainStats);
+        tgl(I_EZDA, "E.Z.D.A.: save new shaders on calm frames", g_cfg.ezda);
         sec("OVERLAY");
         cho(I_POS, "Overlay position", posN[g_cfg.overlayPos & 3]);
         cho(I_SCALE, "Overlay size", Fmt("%d%%", g_cfg.overlayScale));
