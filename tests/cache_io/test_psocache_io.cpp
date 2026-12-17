@@ -118,6 +118,25 @@ int main() {
     PsoCompact(pk); CHECK(g_psoFileVer == 2); CHECK(g_psoPending.empty());       // already part of the new file -> not queued again
     ResetProcess(); PsoLoadFile(); CHECK(AllMatch(22));
 
+    printf("== 11. E.Z.D.A. slices (1.1.9): PsoFlush(budget) takes a bounded slice, keeps the order, loses nothing, the pending counters follow\n");
+    g_truth.clear(); ResetProcess(); g_psoGpuKey = 0x4321; PsoLoadFile(); CHECK(g_psoFileOk && g_psoFileVer == 2);
+    { size_t sumRaw = 0; for (int i = 0; i < 40; i++) { StoreRaw(0x900 + i, Blob(50000 + i * 10, 900 + i, true)); sumRaw += 50000 + i * 10; }
+      { std::lock_guard<std::mutex> lk(g_psoQMx); PsoRecountPendingLocked(); } CHECK(ezda::pendBytes.load() == sumRaw); CHECK(ezda::pendSince.load() != 0);
+      size_t before = g_psoPending.size(); int calls = 0; uint64_t firstKeyLeft = 0;
+      while (!g_psoPending.empty() && calls < 100) {
+          const size_t n0 = g_psoPending.size(); const uint64_t headKey = g_psoPending.front().first; (void)headKey;
+          PsoFlush(pk, 300000); calls++; const size_t n1 = g_psoPending.size();
+          CHECK(n1 < n0); CHECK(n0 - n1 <= 7);                                     // 300000 / 50000 = at most 6 (+ rounding), never everything
+          if (!g_psoPending.empty()) { firstKeyLeft = g_psoPending.front().first; CHECK(firstKeyLeft == 0x900 + (before - n1)); }   // the rest keeps its order
+          size_t left = 0; for (auto& e : g_psoPending) left += e.second->size(); CHECK(ezda::pendBytes.load() == left);
+      }
+      CHECK(g_psoPending.empty()); CHECK(calls >= 6 && calls <= 8); CHECK(ezda::pendBytes.load() == 0); CHECK(ezda::pendSince.load() == 0);
+      CHECK(AllMatch(40)); ResetProcess(); PsoLoadFile(); CHECK(g_psoFileOk); CHECK(AllMatch(40));      // all 40 are in the FILE, once each
+      { std::shared_lock<std::shared_mutex> lk(g_psoMx); CHECK(g_psoMap.size() == 40); } }
+    g_truth.clear(); ResetProcess(); g_psoGpuKey = 0x4322; PsoLoadFile(); StoreRaw(0xB00, Blob(900000, 5, true)); StoreRaw(0xB01, Blob(1000, 6, true));
+    PsoFlush(pk, 1000); CHECK(g_psoPending.size() == 1);                              // an entry bigger than the budget still goes out alone (a slice always makes progress)
+    PsoFlush(pk, 1000); CHECK(g_psoPending.empty());
+
     printf("harness: %d checks ok, %d failed\n", oks, fails);
     return fails ? 1 : 0;
 }
